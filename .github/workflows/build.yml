@@ -1,0 +1,208 @@
+# Builds LocalSend (Windows x64) from the upstream source WITHOUT forking it,
+# and publishes the result to a release of THIS repository.
+#
+# Put this file at:  .github/workflows/build-localsend.yml
+# Run it from:       Actions tab -> "Build LocalSend (Windows, unsigned)" -> Run workflow
+#
+# Output: portable ZIP + Inno Setup installer + SHA256SUMS.txt (all UNSIGNED).
+
+name: Build LocalSend (Windows, unsigned)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "localsend/localsend branch, tag or full commit SHA to build (default = the commit whose source was reviewed)"
+        required: false
+        default: "2da80e7877490586e5352262a3d96b59279b2c2a"
+        type: string
+      release_tag:
+        description: "Tag for the release in THIS repo (empty = auto: v<version>-<shortsha>-build<run>)"
+        required: false
+        default: ""
+        type: string
+
+# Default for every job: read-only. Only the release job below gets write access.
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build job: runs upstream code (flutter pub get, cargo build scripts, ...),
+  # so it deliberately has NO write permission and keeps no credentials.
+  # ---------------------------------------------------------------------------
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      upstream_sha: ${{ steps.meta.outputs.upstream_sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Fix long file paths
+        run: git config --system core.longpaths true
+
+      # The upstream repo is checked out into the workspace root, so every path
+      # below is identical to the upstream workflows.
+      # Submodules are intentionally NOT fetched (support/submodules/flutter is
+      # the whole Flutter repo and is not needed; Flutter comes from flutter-action).
+      - name: Checkout upstream source (localsend/localsend)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: localsend/localsend
+          ref: ${{ inputs.upstream_ref }}
+          persist-credentials: false
+
+      - name: Read version, Flutter version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          $m = Select-String -Path app/pubspec.yaml -Pattern '^version:\s*(\d+\.\d+\.\d+)' | Select-Object -First 1
+          if (-not $m) { throw "Could not read the version from app/pubspec.yaml" }
+          $version = $m.Matches[0].Groups[1].Value
+
+          $sha = (git rev-parse HEAD).Trim()
+          $short = $sha.Substring(0, 7)
+
+          # Same Flutter version the upstream project pins (fallback = value used by upstream at review time)
+          $flutter = '3.41.9'
+          if (Test-Path .fvmrc) { $flutter = (Get-Content .fvmrc -Raw | ConvertFrom-Json).flutter }
+
+          $tag = $env:INPUT_TAG
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v$version-$short-build$($env:RUN_NUMBER)" }
+          if ($tag -notmatch '^[A-Za-z0-9._-]+$') { throw "Invalid release tag: $tag" }
+
+          "version=$version"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "upstream_sha=$sha"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "flutter=$flutter"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag"             | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "LocalSend $version @ $sha | Flutter $flutter | tag $tag"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ steps.meta.outputs.flutter }}
+          channel: stable
+
+      # Required by the CMake install step (app/windows/CMakeLists.txt installs
+      # localsend_msix_helper.msix). It stays unsigned and is NOT shipped (see below).
+      - name: Build MSIX helper
+        shell: pwsh
+        run: |
+          $makepri = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\10.*\x64\makepri.exe' | Select-Object -Last 1
+          & $makepri.FullName new /pr support\build\msix\content /cf support\build\msix\priconfig.xml /mn support\build\msix\content\AppxManifest.xml /of support\build\msix\content\resources.pri /o
+          & 'C:\Program Files (x86)\Windows Kits\10\App Certification Kit\makeappx.exe' pack /o /d support\build\msix\content /nv /p app\windows\localsend_msix_helper.msix
+
+      - name: Dependencies
+        working-directory: app
+        run: flutter pub get
+
+      # The Rust core is compiled from source by cargokit (rustup installs the
+      # toolchain pinned in rust-toolchain.toml automatically).
+      - name: Compile for Windows
+        working-directory: app
+        run: flutter build windows
+
+      - name: Package portable ZIP, installer and checksums
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $release = Join-Path $PWD 'app\build\windows\x64\runner\Release'
+          $out = Join-Path $env:RUNNER_TEMP 'out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          # ---------- Portable ZIP ----------
+          $portable = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item -Path "$release\*" -Destination $portable -Recurse
+          # An empty settings.json next to the exe switches the app to portable mode
+          Set-Content -Path "$portable\settings.json" -Value '{}' -Encoding utf8NoBOM
+          Copy-Item -Path 'support\build\windows\x64\*.dll' -Destination $portable
+          # The MSIX helper only makes sense for the installer (and would be unsigned)
+          Remove-Item "$portable\localsend_msix_helper.msix", "$portable\install_msix_helper.ps1", "$portable\localsend_app.exe.manifest"
+          # Apache-2.0: pass the license text on to recipients
+          Copy-Item -Path 'LICENSE' -Destination "$portable\LICENSE.txt"
+          Compress-Archive -Path "$portable\*" -DestinationPath "$out\LocalSend-$($env:VERSION)-windows-x86-64-portable.zip"
+
+          # ---------- Installer (Inno Setup, unsigned, without MSIX helper) ----------
+          $inno = Join-Path $env:RUNNER_TEMP 'inno'
+          $innoResult = Join-Path $env:RUNNER_TEMP 'inno-result'
+          New-Item -ItemType Directory -Force -Path $inno, $innoResult | Out-Null
+          Copy-Item -Path "$release\*" -Destination $inno -Recurse
+          Copy-Item -Path 'app\assets\packaging\logo.ico' -Destination $inno
+          Copy-Item -Path 'support\build\windows\x64\*' -Destination $inno -Recurse
+          iscc /DSkipSignTool /DSkipMsixHelper "/DPayloadDir=$inno" "/DResultDir=$innoResult" support\scripts\compile_windows_exe-inno.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc failed with exit code $LASTEXITCODE" }
+          Move-Item -Path "$innoResult\localsend.exe" -Destination "$out\LocalSend-$($env:VERSION)-windows-x86-64.exe"
+
+          # ---------- Checksums (computed before the sums file exists) ----------
+          $lines = Get-ChildItem -Path $out -File | Get-FileHash -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
+          }
+          $lines | Set-Content -Path "$out\SHA256SUMS.txt" -Encoding utf8NoBOM
+          Get-Content "$out\SHA256SUMS.txt"
+
+      - name: Upload build output
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: localsend-windows
+          path: ${{ runner.temp }}\out\*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Release job: only publishes the finished files. Runs no upstream code.
+  # Creates the tag automatically if it does not exist yet.
+  # ---------------------------------------------------------------------------
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build output
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: localsend-windows
+          path: dist
+
+      - name: Publish release in this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          UPSTREAM_SHA: ${{ needs.build.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+
+          {
+            echo "Unofficial, **unsigned** Windows x64 build of [LocalSend](https://github.com/localsend/localsend) ${VERSION}."
+            echo
+            echo "- Source: https://github.com/localsend/localsend/commit/${UPSTREAM_SHA}"
+            echo "- Built by: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Not signed by the LocalSend authors, so Windows SmartScreen will show a warning."
+            echo "- LocalSend is licensed under Apache-2.0 (see the source link above)."
+            echo
+            echo "SHA-256:"
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+
+          # Create the release (and the tag, pointing at this repo's current commit),
+          # or just replace the assets if a release with this tag already exists.
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "LocalSend ${VERSION} (${UPSTREAM_SHA:0:7})" \
+              --notes-file notes.md
+          fi
